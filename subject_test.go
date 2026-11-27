@@ -222,3 +222,7 @@ func TestParseFiletime(t *testing.T) {
 		t.Errorf("parseFiletime accepted a 3 byte value")
 	}
 }
+
+func oidList(oids ...asn1.ObjectIdentifier) []asn1.ObjectIdentifier {
+	return oids
+}

@@ -29,7 +29,9 @@
 package authrootstl
 
 import (
+	"crypto/x509"
 	"encoding/asn1"
+	"errors"
 	"fmt"
 	"math/big"
 	"time"
@@ -46,54 +48,47 @@ type CTL struct {
 	Subjects       []Subject
 }
 
+// ParseAuthrootstl parses authroot.stl.  It returns an error unless
+// the file is a root list with a valid signature from Microsoft.
+//
+// Note that an old authroot.stl continues to have a valid signature:
+// the signer's certificate is validated as of the list's effective date,
+// since it is short-lived and there is no timestamp.  To prevent rollback,
+// the caller should compare EffectiveDate with that of the last list it
+// accepted.
 func ParseAuthrootstl(der cryptobyte.String) (*CTL, error) {
-	_, content, err := parsePKCS7(der)
+	roots, err := microsoftRoots()
+	if err != nil {
+		return nil, err
+	}
+	return parseAuthrootstl(der, roots)
+}
+
+func parseAuthrootstl(der cryptobyte.String, roots *x509.CertPool) (*CTL, error) {
+	data, err := parseSignedData(der)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing PKCS#7: %w", err)
 	}
-	ctl, err := parseCTL(content)
+	signers, err := data.verifySignature()
+	if err != nil {
+		return nil, fmt.Errorf("error verifying signature: %w", err)
+	}
+	// The signature is now known to be valid, but not that it's from a
+	// trusted signer, because verifying that requires the CTL's effective
+	// date.  The CTL must not be returned until the signer has been verified.
+	ctl, err := parseCTL(data.content)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing CTL: %w", err)
 	}
-	return ctl, nil
-}
-
-func parsePKCS7(der cryptobyte.String) (asn1.ObjectIdentifier, []byte, error) {
-	var sequence cryptobyte.String
-	if !der.ReadASN1(&sequence, cryptobyte_asn1.SEQUENCE) {
-		return nil, nil, fmt.Errorf("malformed SEQUENCE")
+	var errs []error
+	for _, signer := range signers {
+		err := verifySigner(signer, data.certs, roots, ctl.EffectiveDate)
+		if err == nil {
+			return ctl, nil
+		}
+		errs = append(errs, fmt.Errorf("error verifying signer %q: %w", signer.Subject, err))
 	}
-	if !sequence.SkipASN1(cryptobyte_asn1.OBJECT_IDENTIFIER) {
-		return nil, nil, fmt.Errorf("malformed OBJECT IDENTIFIER")
-	}
-	if !sequence.ReadASN1(&sequence, cryptobyte_asn1.Tag(0).Constructed().ContextSpecific()) {
-		return nil, nil, fmt.Errorf("malformed SEQUENCE 2")
-	}
-	if !sequence.ReadASN1(&sequence, cryptobyte_asn1.SEQUENCE) {
-		return nil, nil, fmt.Errorf("malformed SEQUENCE 3")
-	}
-	if !sequence.SkipASN1(cryptobyte_asn1.INTEGER) {
-		return nil, nil, fmt.Errorf("malformed INTEGER")
-	}
-	if !sequence.SkipASN1(cryptobyte_asn1.SET) {
-		return nil, nil, fmt.Errorf("malformed SET")
-	}
-	if !sequence.ReadASN1(&sequence, cryptobyte_asn1.SEQUENCE) {
-		return nil, nil, fmt.Errorf("malformed SEQUENCE 4")
-	}
-	var oid asn1.ObjectIdentifier
-	if !sequence.ReadASN1ObjectIdentifier(&oid) {
-		return nil, nil, fmt.Errorf("malformed content OBJECT IDENTIFIER")
-	}
-	if !sequence.ReadASN1(&sequence, cryptobyte_asn1.Tag(0).Constructed().ContextSpecific()) {
-		return nil, nil, fmt.Errorf("malformed SEQUENCE 5")
-	}
-	var content cryptobyte.String
-	var contentTag cryptobyte_asn1.Tag
-	if !sequence.ReadAnyASN1Element(&content, &contentTag) {
-		return nil, nil, fmt.Errorf("malformed content element")
-	}
-	return oid, content, nil
+	return nil, errors.Join(errs...)
 }
 
 func parseCTL(der cryptobyte.String) (*CTL, error) {
@@ -104,8 +99,16 @@ func parseCTL(der cryptobyte.String) (*CTL, error) {
 	} else if !der.Empty() {
 		return nil, fmt.Errorf("trailing bytes after SEQUENCE")
 	}
-	if !sequence.SkipASN1(cryptobyte_asn1.SEQUENCE) {
-		return nil, fmt.Errorf("malformed signers SEQUENCE")
+	var subjectUsage cryptobyte.String
+	if !sequence.ReadASN1Element(&subjectUsage, cryptobyte_asn1.SEQUENCE) {
+		return nil, fmt.Errorf("malformed subject usage SEQUENCE")
+	}
+	// Microsoft signs other kinds of CTLs, such as the list of disallowed
+	// certificates, with the same key, so make sure this is a root list.
+	if usages, err := parseEnhkeyUsage(subjectUsage); err != nil {
+		return nil, fmt.Errorf("malformed subject usage: %w", err)
+	} else if len(usages) != 1 || !usages[0].Equal(oidRootListSigner) {
+		return nil, fmt.Errorf("subject usage is %v instead of root list signer; not a root list", usages)
 	}
 	if !sequence.ReadASN1Integer(&ctl.SequenceNumber) {
 		return nil, fmt.Errorf("malformed sequence number INTEGER")
