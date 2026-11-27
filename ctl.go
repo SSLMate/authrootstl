@@ -43,6 +43,7 @@ type CTL struct {
 	EffectiveDate  time.Time
 	CTLogsVersion  []int32
 	CTLogs         [][]byte
+	Subjects       []Subject
 }
 
 func ParseAuthrootstl(der cryptobyte.String) (*CTL, error) {
@@ -115,8 +116,14 @@ func parseCTL(der cryptobyte.String) (*CTL, error) {
 	if !sequence.SkipASN1(cryptobyte_asn1.SEQUENCE) {
 		return nil, fmt.Errorf("malformed algorithm identifier SEQUENCE")
 	}
-	if !sequence.SkipASN1(cryptobyte_asn1.SEQUENCE) {
+	var entries cryptobyte.String
+	if !sequence.ReadASN1(&entries, cryptobyte_asn1.SEQUENCE) {
 		return nil, fmt.Errorf("malformed entries SEQUENCE")
+	}
+	var err error
+	ctl.Subjects, err = parseSubjects(entries)
+	if err != nil {
+		return nil, fmt.Errorf("error parsing entries: %w", err)
 	}
 	var extensions cryptobyte.String
 	var hasExtensions bool
