@@ -34,6 +34,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"time"
 
 	"golang.org/x/crypto/cryptobyte"
@@ -61,15 +62,41 @@ func ParseAuthrootstl(der cryptobyte.String) (*CTL, error) {
 	if err != nil {
 		return nil, err
 	}
-	return parseAuthrootstl(der, roots)
+	return parseAuthrootstl(der, false, func(signer *x509.Certificate, intermediates []*x509.Certificate, at time.Time) error {
+		return verifySigner(signer, intermediates, roots, at)
+	})
 }
 
-func parseAuthrootstl(der cryptobyte.String, roots *x509.CertPool) (*CTL, error) {
+// ParseArchivedAuthrootstl is like ParseAuthrootstl, except that it
+// can also parse versions of authroot.stl from before 2020, which were
+// signed using SHA-1 by certificates that chain, through certificates
+// signed using SHA-1 or MD5, to Microsoft roots that have since expired.
+//
+// SHA-1 and MD5 are not collision resistant, so this must only be
+// used for an authroot.stl which is known to be old, such as one from
+// an archive.  Never use it for a newly-downloaded authroot.stl.
+func ParseArchivedAuthrootstl(der cryptobyte.String) (*CTL, error) {
+	roots, err := parseEmbeddedCerts(microsoftRoot2010, microsoftRoot2001, microsoftRoot1997)
+	if err != nil {
+		return nil, err
+	}
+	extraIntermediates, err := parseEmbeddedCerts(microsoftCTLPCA2009)
+	if err != nil {
+		return nil, err
+	}
+	return parseAuthrootstl(der, true, func(signer *x509.Certificate, intermediates []*x509.Certificate, at time.Time) error {
+		return verifyArchivedSigner(signer, slices.Concat(intermediates, extraIntermediates), roots, at)
+	})
+}
+
+type verifySignerFunc func(signer *x509.Certificate, intermediates []*x509.Certificate, at time.Time) error
+
+func parseAuthrootstl(der cryptobyte.String, allowSHA1 bool, verifySigner verifySignerFunc) (*CTL, error) {
 	data, err := parseSignedData(der)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing PKCS#7: %w", err)
 	}
-	signers, err := data.verifySignature()
+	signers, err := data.verifySignature(allowSHA1)
 	if err != nil {
 		return nil, fmt.Errorf("error verifying signature: %w", err)
 	}
@@ -82,7 +109,7 @@ func parseAuthrootstl(der cryptobyte.String, roots *x509.CertPool) (*CTL, error)
 	}
 	var errs []error
 	for _, signer := range signers {
-		err := verifySigner(signer, data.certs, roots, ctl.EffectiveDate)
+		err := verifySigner(signer, data.certs, ctl.EffectiveDate)
 		if err == nil {
 			return ctl, nil
 		}
